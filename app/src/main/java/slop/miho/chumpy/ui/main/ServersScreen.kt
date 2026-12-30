@@ -96,6 +96,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -191,6 +193,10 @@ import slop.miho.chumpy.ui.wallpapers.ReportBarCoverage
 import slop.miho.chumpy.ui.wallpapers.withSurfaceOpacity
 import slop.miho.chumpy.ui.theme.LocalUiSettings
 
+/** How many server rows are composed when the list opens; more join in pages on scroll. */
+private const val InitialServerRows = 8
+private const val ServerRowPage = 8
+
 /**
  * The servers screen: one subscription card up top (the database tile with the reload
  * button under it; the card's tap unrolls the subscription list below it with the same
@@ -277,6 +283,15 @@ fun ServersScreen(
             }
         }
     }
+    // Servers join the list a page at a time: the off-screen tail stays out of composition
+    // and out of the list's measure/draw work until the user scrolls near it.
+    var rowLimit by rememberSaveable(selectedSubscription?.id) { mutableIntStateOf(InitialServerRows) }
+    val visibleRows = remember(rows, rowLimit) {
+        if (rows.size <= rowLimit) rows else rows.take(rowLimit)
+    }
+    LaunchedEffect(selectedSubscription?.id, searchQuery, protocolFilter, aliveOnly, revealConcealed) {
+        rowLimit = InitialServerRows
+    }
     val manualConfigs = selectedSubscription?.id == STANDALONE_SUBSCRIPTION_ID
     val selectableIds = remember(rows, manualConfigs) {
         if (manualConfigs) rows.filter { it.subscriptionId == null }.mapTo(linkedSetOf()) { it.id } else emptySet()
@@ -325,19 +340,6 @@ fun ServersScreen(
     // shears off the pin that rides outside the card's edge — the very half-light would
     // cut the mark it was meant to carry.
     val rowFoldDim = remember { { lerp(1f, 0.45f, foldShown()) } }
-
-    // The reorder spring is for reorders only. The chooser's fold grows inside the same
-    // list, and every placement it shifts is a placement notification to the rows
-    // below — a spring there would leave them riding under the fold's own clock,
-    // late and bouncing, the two laid over each other for its whole settle. So the
-    // rows take the spring only once the fold is fully out of the picture — closed,
-    // settled, and no gesture holding a half-walked close.
-    val movesSettled by remember {
-        derivedStateOf {
-            !dropdownOpen && foldHeightLead.isNaN() && foldAlphaLead.isNaN() &&
-                !foldHeight.isRunning && !foldAlpha.isRunning
-        }
-    }
 
     val pageOnStage = slop.miho.chumpy.ui.wallpapers.LocalPageOnStage.current
     val controller = slop.miho.chumpy.ui.components.LocalInputMode.current == slop.miho.chumpy.ui.components.InputMode.CONTROLLER
@@ -419,6 +421,23 @@ fun ServersScreen(
     }
     val rowsReachBar by rememberContentUnderBar(listState)
     ReportBarCoverage(contentUnderBar, underlaid = rowsReachBar)
+
+    // Admit the next page when the end of the staged list comes into view. The check rides
+    // the lazy list's layout info directly, so scrolling past the threshold only flips a
+    // boolean when it crosses — no per-row recomposition.
+    LaunchedEffect(listState, visibleRows.size, rows.size) {
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible >= layout.totalItemsCount - 4
+        }
+            .distinctUntilChanged()
+            .collect { nearEnd ->
+                if (nearEnd && visibleRows.size < rows.size) {
+                    rowLimit = (visibleRows.size + ServerRowPage).coerceAtMost(rows.size)
+                }
+            }
+    }
 
     // The wave grows with the pull while a ping sweep runs; the servers are reachable with
     // or without the tunnel, so the pull always answers.
@@ -624,30 +643,23 @@ fun ServersScreen(
                         }
                     }
                 }
-                itemsIndexed(rows, key = { _, profile -> "profile:${profile.id}" }, contentType = { _, _ -> "server" }) { index, profile ->
+                itemsIndexed(visibleRows, key = { _, profile -> "profile:${profile.id}" }, contentType = { _, _ -> "server" }) { index, profile ->
                     // The rows under the fold or a row's menu are out of play — out of
                     // touch, and out of the controller's walk: the dim is the button, and
                     // the dpad may not stop on what it has taken off the table. The entry
                     // wall makes it law at the grant itself — a move aimed under the dim
                     // dies at its edge, wherever in the list it was headed.
-                    // A row that trades its place walks there on the fold's own spring —
-                    // the offset rides a graphics layer, so a whole re-sort moving at once
-                    // costs layers, never layout passes. The placement alone animates:
-                    // rows are never born mid-list, they arrive with a fresh key and land
-                    // where the list puts them, no fade to soften what would be a crowd.
-                    // While the fold stands or settles the spring steps aside — see
-                    // [movesSettled] — so the rows never chase the fold's own clock.
-                    Box(Modifier
-                        .then(if (movesSettled && !(state.isPinging && state.sort == ServersSort.PING)) {
-                            Modifier.animateItem(placementSpec = motion.defaultSpatialSpec())
-                        } else {
-                            Modifier
-                        })
-                        .focusProperties {
-                            val out = menuHost != null || dropdownOpen
-                            canFocus = !out
-                            onEnter = { if (out) cancelFocusChange() }
-                        }) {
+                    // Reordering snaps rows into place rather than attaching a placement
+                    // animation layer to every visible row: on a long server list that
+                    // per-row layer work was paid on every open and scroll, while a sort
+                    // change is rare and does not need motion to stay readable.
+                    Box(Modifier.then(if (controller) {
+                            Modifier.focusProperties {
+                                val out = menuHost != null || dropdownOpen
+                                canFocus = !out
+                                onEnter = { if (out) cancelFocusChange() }
+                            }
+                        } else Modifier)) {
                         ServerGroupRow(
                             profile = profile,
                             index = index,
@@ -1788,6 +1800,9 @@ private fun SubscriptionDropdown(
                 // the delete that asks the heavier question. The loose configs' row
                 // owns no subscription, so it owns no menu either: its members answer
                 // their own long press in the server list below.
+                // The account's directory row has no menu either: its servers, their
+                // refresh and the sign-out that clears them all belong to the Mozilla
+                // session, not to a pasted URL.
                 onMenuOpen = if (subscription.id == STANDALONE_SUBSCRIPTION_ID ||
                     subscription.id == FoxyDirectory.SUBSCRIPTION_ID
                 ) {
@@ -2641,12 +2656,14 @@ private fun ServerGroupRow(
 ) {
     val outer = MaterialTheme.shapes.extraLarge
     val inner = MaterialTheme.shapes.extraSmall
-    val shape = RoundedCornerShape(
-        topStart = if (index == 0) outer.topStart else inner.topStart,
-        topEnd = if (index == 0) outer.topEnd else inner.topEnd,
-        bottomStart = if (index == total - 1) outer.bottomStart else inner.bottomStart,
-        bottomEnd = if (index == total - 1) outer.bottomEnd else inner.bottomEnd,
-    )
+    val shape = remember(index, total, outer, inner) {
+        RoundedCornerShape(
+            topStart = if (index == 0) outer.topStart else inner.topStart,
+            topEnd = if (index == 0) outer.topEnd else inner.topEnd,
+            bottomStart = if (index == total - 1) outer.bottomStart else inner.bottomStart,
+            bottomEnd = if (index == total - 1) outer.bottomEnd else inner.bottomEnd,
+        )
+    }
     // The menu's plumbing lives only in the row that holds it: born the first time
     // this row opens its menu, kept after for the exit walk (the popup stands
     // through its own fade), and gone with the row when the list recycles it. A
@@ -2832,6 +2849,7 @@ private fun ServerRow(
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
     val uiSettings = LocalUiSettings.current
+    val controllerMode = LocalInputMode.current == InputMode.CONTROLLER
     val masked = uiSettings.maskAddresses
     val compact = uiSettings.compactServerList
     val emojiStickers = uiSettings.emojiStickers
@@ -2853,25 +2871,16 @@ private fun ServerRow(
     val darkRow = colors.surface.luminance() < 0.5f
     val cyclingHue = if (pride != null) prideHueCycle() else null
 
-    // The row's whole paint walks one progress — selection's own. Every color the
-    // row wears is a lerp between its two stances, so one float drives them all: no
-    // animator machinery standing per color on every row in the list, just the one
-    // that walks while this row is picked. The dim rides its own float, read in the
-    // layer below: a menu opening over the list never recomposes a row.
-    val selection by animateFloatAsState(
-        targetValue = if (selected) 1f else 0f,
-        animationSpec = motion.defaultEffectsSpec(),
-        label = "server selection",
-    )
+    // Selection and dim snap instead of running an Animatable per row. With every
+    // listed server carrying its own animator, scrolling composed two fresh animations
+    // per row that entered the viewport just to sit at rest; the discrete colour change
+    // reads instantly and keeps the list cheap regardless of how many servers there are.
+    val selection = if (selected) 1f else 0f
     // Another row's open menu lays its half-light over this one — the same 0.45 the
     // chooser dims the whole list with, worn row by row. A concealed row wears it
     // always, the reveal mode's own uniform: half-light and the slashed eye at the
     // end saying what the chip called back.
-    val dim by animateFloatAsState(
-        targetValue = if (dimmed || (profile.concealed && selectionChecked == null)) 0.45f else 1f,
-        animationSpec = motion.defaultEffectsSpec(),
-        label = "server row dim",
-    )
+    val dim = if (dimmed || (profile.concealed && selectionChecked == null)) 0.45f else 1f
     val contentColor = lerp(colors.onSurface, colors.onPrimaryContainer, selection)
     val extraColor = if ((profile.testDelayMillis ?: 0L) >= HIGH_PING_MILLIS) {
         colors.primary
@@ -2909,15 +2918,23 @@ private fun ServerRow(
     val crossed = isPingingRow ||
         (pingSweepStart != null && (profile.lastTestAt ?: 0L) < pingSweepStart)
     val strike = if (crossed) TextDecoration.LineThrough else null
-    val resultPoke = rememberHapticSoftPoke()
-    var measured by remember(profile.id) { mutableStateOf(false) }
-    LaunchedEffect(profile.id, displayedDelay, hasPingResult) {
-        if (measured && hasPingResult) resultPoke()
-        measured = true
+    // Only rows with haptics enabled carry the result watcher: otherwise every listed row
+    // would launch a coroutine just to sit waiting for a ping that may never change.
+    if (uiSettings.hapticFeedback) {
+        val resultPoke = rememberHapticSoftPoke()
+        var measured by remember(profile.id) { mutableStateOf(false) }
+        LaunchedEffect(profile.id, displayedDelay, hasPingResult) {
+            if (measured && hasPingResult) resultPoke()
+            measured = true
+        }
     }
 
     val canPing = !profile.concealed
-    val pingLabel = stringResource(R.string.server_ping_action)
+    val pingLabel = if (canPing && selectionChecked == null) {
+        stringResource(R.string.server_ping_action)
+    } else {
+        ""
+    }
     val rowAction = if (selectionChecked != null) {
         Modifier.toggleable(
             value = selectionChecked,
@@ -2927,7 +2944,7 @@ private fun ServerRow(
         )
     } else {
         Modifier
-            .controllerContextMenu(onMenuOpen)
+            .then(if (controllerMode) Modifier.controllerContextMenu(onMenuOpen) else Modifier)
             .then(if (canPing) Modifier.semantics {
                 customActions = listOf(CustomAccessibilityAction(pingLabel) { onPing(); true })
             } else Modifier)
@@ -2952,13 +2969,15 @@ private fun ServerRow(
     // the pin each in their own layer instead, so the one follows the other into
     // the half-light without losing the pin's overhang.
     Box(modifier = Modifier.fillMaxWidth()) {
-        Surface(
-            shape = shape,
-            color = containerColor,
-            contentColor = contentColor,
+        // Plain clipped box instead of an M3 Surface: a Surface carries its own
+        // composition locals, tonal-elevation machinery and defaults table per row,
+        // while a server row only draws a rounded container behind its body.
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { alpha = dim * foldDim() },
+                .graphicsLayer { alpha = dim * foldDim() }
+                .clip(shape)
+                .background(containerColor),
         ) {
             // The row's body laid out by hand, to ListItem's own drawing — the M3
             // component carries a colors machine and a defaults table every row paid
@@ -2966,9 +2985,17 @@ private fun ServerRow(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(shape)
-                    .focusRing(inset = true, gap = 1.dp)
-                    .restoreControllerFocus(menu?.open == true)
+                    // Both the focus ring and the focus-restore helper are composed
+                    // modifiers with their own animation state. They do nothing in touch
+                    // mode, so each server row skips them entirely unless a controller is
+                    // driving the app.
+                    .then(if (controllerMode) {
+                        Modifier
+                            .focusRing(inset = true, gap = 1.dp)
+                            .restoreControllerFocus(menu?.open == true)
+                    } else {
+                        Modifier
+                    })
                     .then(rowAction)
                     // ListItem's own floor: a two-line row stands at least 72dp tall —
                     // compact mode collapses to a crisp single 50dp row.
@@ -3045,6 +3072,7 @@ private fun ServerRow(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = title,
+                            color = contentColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
@@ -3052,7 +3080,7 @@ private fun ServerRow(
                         // The last real ping with 3-tier quality dot: green (<120 ms),
                         // amber (120..300 ms), red (>300 ms or unreachable).
                         run {
-                            if (LocalUiSettings.current.simpleTransitions) {
+                            if (uiSettings.simpleTransitions) {
                                 if (hasPingResult) {
                                     PingInlineBadge(
                                         delayMillis = displayedDelay,

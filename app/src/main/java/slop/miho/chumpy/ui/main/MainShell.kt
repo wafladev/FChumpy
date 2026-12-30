@@ -55,6 +55,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,6 +118,9 @@ import slop.miho.chumpy.ui.wallpapers.WallpaperBackdrop
 import slop.miho.chumpy.ui.wallpapers.backdropTooDark
 import slop.miho.chumpy.ui.wallpapers.offlineDesaturation
 import slop.miho.chumpy.ui.wallpapers.rememberDecodedWallpaper
+import slop.miho.chumpy.ui.wallpapers.rememberSettledWallpaperBlur
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.graphics.drawscope.translate
 import slop.miho.chumpy.ui.wallpapers.scrimColor
 import slop.miho.chumpy.ui.wallpapers.wallpaperZoomTarget
 
@@ -311,10 +315,13 @@ fun MainShell(viewModel: MainViewModel) {
             animationSpec = motion.defaultSpatialSpec(),
             label = "wallpaper zoom",
         )
-        val blur = animateDpAsState(
-            targetValue = if (homeLook) 0.dp else MAX_WALLPAPER_BLUR * settings.wallpaperBlur,
+        // The blur is only switched on once the away transition settles (see
+        // rememberSettledWallpaperBlur): animating a full-screen RenderEffect every frame
+        // alongside the zoom was the heaviest part of a page switch on weaker GPUs.
+        val blur = rememberSettledWallpaperBlur(
+            away = !homeLook,
+            target = MAX_WALLPAPER_BLUR * settings.wallpaperBlur,
             animationSpec = motion.defaultSpatialSpec(),
-            label = "wallpaper blur",
         )
         val scrim = scrimColor(settings.wallpaperDimTone)
         val scrimAlpha = animateFloatAsState(
@@ -352,14 +359,24 @@ fun MainShell(viewModel: MainViewModel) {
         val glassOverWallpaper = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             wallpaper != null &&
             settings.glassSurfaces
-        val frost = (settings.navigationBarBlur || glassOverWallpaper) && !wide
+        // Mirrors [barFrostActive]: on Home the bar only wears frost over a wallpaper (or
+        // through the classic gradient when it is the plain slab that turns glass); with no
+        // wallpaper on Home it is simply translucent, and recording the screen for it is waste.
+        val frost = (settings.navigationBarBlur || glassOverWallpaper) &&
+            !wide &&
+            (!homeLook || wallpaper != null)
         val behindBar = rememberGraphicsLayer()
-        val recordHomeGlass = glassOverWallpaper
+        // The recorded wallpaper slice exists for Home's server card alone: away from Home
+        // the card is transparent, so re-recording the picture on every away-frame (and
+        // behind unrelated pages) is pure waste. The pager reports when Home is still on
+        // screen (dragging in or fading out); the teleport modes start with it assumed on.
+        var homeGlassVisible by remember { mutableStateOf(true) }
+        val recordHomeGlass = glassOverWallpaper && (wide || homeGlassVisible)
         val homeWallpaperLayer = rememberGraphicsLayer()
-        val parallaxActive = settings.wallpaperParallax &&
-            !settings.simpleTransitions &&
-            !controller &&
-            !wide
+        // Page switches are direct swaps now (old + new page only, never a scrolling strip
+        // through intermediate heavy screens), so the wallpaper no longer needs a parallax
+        // overscan that has to be re-sampled on every transition frame.
+        val parallaxActive = false
         val parallaxOverscan = if (parallaxActive) 1.055f else 1f
         val parallaxReader = remember { mutableStateOf<() -> Float>({ 0f }) }
         val homeGlassReader = remember { mutableStateOf<() -> Float>({ if (atHome) 1f else 0f }) }
@@ -375,10 +392,19 @@ fun MainShell(viewModel: MainViewModel) {
             animationSpec = motion.defaultSpatialSpec(),
             label = "bar hide",
         )
-        val barFootprintPx = with(LocalDensity.current) {
+        val density = LocalDensity.current
+        val barFootprintPx = with(density) {
             (FloatingBottomBarReservedHeight +
                 WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()).roundToPx()
         }
+        // The frost's recording layer covers only the bottom strip the bar can ever float
+        // over (its footprint plus a little shadow margin), not the whole window: a
+        // full-screen offscreen layer re-recorded on every scrolling/animation frame was
+        // doubling the fill-rate of the entire UI. The layer keeps root-aligned x and its
+        // topLeft carries the strip's root y, so the bar's drawLayer places the slice at
+        // the very spot it was cut from.
+        val frostStripPx = barFootprintPx + with(density) { 32.dp.roundToPx() }
+        val frostStripTopPx = (constraints.maxHeight - frostStripPx).coerceAtLeast(0)
         CompositionLocalProvider(
             slop.miho.chumpy.ui.components.LocalControllerHomeFocusAction provides if (wide) ({
                 reseating.value = true
@@ -408,13 +434,28 @@ fun MainShell(viewModel: MainViewModel) {
             LocalBarUnderlay provides barUnderlay,
             LocalBarCanFade provides homeLook,
         ) {
+            Box(Modifier.fillMaxSize()) {
+            // The backdrop the bar draws its glass from: only the bottom strip the bar
+            // floats over is recorded, not the whole window. A full-screen offscreen layer
+            // re-recorded on every animation/scroll frame doubled the rasterization of the
+            // entire UI; the strip keeps the layer small, and the bar still reads the exact
+            // slice behind it (the layer's topLeft places it at the strip's root position).
+            // The bar itself stands outside this box, so the layer never contains the bar.
             Box(
                 Modifier
                     .fillMaxSize()
                     .then(
                         if (frost) {
                             Modifier.drawWithContent {
-                                behindBar.record { this@drawWithContent.drawContent() }
+                                val stripW = size.width.roundToInt().coerceAtLeast(1)
+                                val stripH = (size.height - frostStripTopPx).roundToInt().coerceAtLeast(1)
+                                behindBar.topLeft = IntOffset(0, frostStripTopPx)
+                                behindBar.record(IntSize(stripW, stripH)) {
+                                    translate(top = -frostStripTopPx.toFloat()) {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                }
+                                this@drawWithContent.drawContent()
                                 drawLayer(behindBar)
                             }
                         } else {
@@ -524,6 +565,7 @@ fun MainShell(viewModel: MainViewModel) {
                     interfaceScroll = interfaceScroll,
                     onParallaxReader = { parallaxReader.value = it },
                     onHomeGlassReader = { homeGlassReader.value = it },
+                    onHomeGlassVisible = { homeGlassVisible = it },
                     pageEntranceRequester = pageEntranceRequester,
                     subscriptions = subscriptions,
                     selectedSubscription = selectedSubscription,
@@ -732,6 +774,7 @@ fun MainShell(viewModel: MainViewModel) {
                 }
             } else {
                 bar()
+            }
             }
         }
     }
@@ -1073,6 +1116,8 @@ private fun MainPagerStrip(
     interfaceScroll: ScrollState,
     onParallaxReader: (() -> Float) -> Unit = {},
     onHomeGlassReader: (() -> Float) -> Unit = {},
+    /** Whether Home is still on screen (dragging in, leaving, or resting), for its card glass. */
+    onHomeGlassVisible: (Boolean) -> Unit = {},
     /**
      * The two-pane split: Home's slot stands empty — the screen it names owns the left
      * pane there, and picking it parks this strip's half on the wallpaper alone.
@@ -1123,7 +1168,11 @@ private fun MainPagerStrip(
     onDisconnect: () -> Unit,
 ) {
     val controller = LocalInputMode.current == InputMode.CONTROLLER
-    val directTransitions = uiSettings.simpleTransitions || controller
+    // Every page switch now swaps only the outgoing and incoming screens: the old
+    // strip-through-every-page mode composed several heavy screens mid-flight and was
+    // the main source of transition lag. "Simple transitions" still trims the page
+    // animation to a plain fade and disables the remaining optional effects.
+    val directTransitions = true
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val pageWidth = constraints.maxWidth.toFloat()
         val settingsOffset = MainTab.entries.size
@@ -1199,6 +1248,22 @@ private fun MainPagerStrip(
         // outgoing page runs a stale content lambda through its fade, and a stale capture
         // would let it keep writing its report over the landing page's own.
         val targetPositionNow = rememberUpdatedState(targetPosition)
+        // The wallpaper slice behind Home's server card is only worth recording while Home
+        // is actually on screen: off the strip's stage the card is transparent, so the
+        // full-screen recording layer would be re-recorded every away-frame for nothing.
+        // A snapshot flow flips this only when Home enters or leaves the window.
+        LaunchedEffect(stripPosition, directTransitions) {
+            snapshotFlow {
+                if (directTransitions) {
+                    directHomeGlass.value > 0.001f || targetPositionNow.value == MainTab.HOME.ordinal
+                } else {
+                    val pos = if (dragPosition.isNaN()) stripPosition.value else dragPosition
+                    pos < 1f
+                }
+            }
+                .distinctUntilChanged()
+                .collect { onHomeGlassVisible(it) }
+        }
         @Composable
         fun destinationPage(position: Int, modeActive: Boolean) {
             // Only the page on stage reports the bar's coverage (see ReportBarCoverage):
@@ -1543,10 +1608,15 @@ private fun MainPagerStrip(
                         targetState = target,
                         contentKey = { if (controller) it.position else it },
                         transitionSpec = {
-                            (fadeIn(if (controller) motion.fastEffectsSpec() else motion.defaultEffectsSpec()) +
-                                slideInVertically(if (controller) motion.fastSpatialSpec() else motion.defaultSpatialSpec()) {
-                                    if (controller && uiSettings.simpleTransitions) 0 else if (controller) it / 12 else it / 3
-                                }) togetherWith fadeOut(motion.fastEffectsSpec())
+                            // Light page switch: a short fade always, plus a tiny lift only
+                            // in the regular mode. Simple mode and controller navigation are a
+                            // pure crossfade so no full-screen translation layer is recorded.
+                            val slideDivisor = if (controller || uiSettings.simpleTransitions) 0 else 18
+                            (fadeIn(motion.fastEffectsSpec()) +
+                                slideInVertically(motion.fastSpatialSpec()) {
+                                    if (slideDivisor == 0) 0 else it / slideDivisor
+                                }) togetherWith
+                                fadeOut(motion.fastEffectsSpec())
                         },
                         label = "direct page switch",
                     ) { page ->
@@ -1595,12 +1665,15 @@ private fun MainPagerStrip(
                     val pageCount = settingsOffset + SettingsCategory.entries.size
                     // Which pages are near enough to show: derived, so the strip recomposes
                     // only when a page enters or leaves — the per-frame slide itself is read
-                    // inside each page's layer.
+                    // inside each page's layer. One page of reach on either side is exactly
+                    // the pages that overlap the viewport; the old 1.5 also kept a fully
+                    // off-screen neighbor composed (and its flows alive) at every rest stop,
+                    // composing three heavy screens for a two-page window.
                     val nearPages by remember {
                         derivedStateOf {
                             val position =
                                 if (dragPosition.isNaN()) stripPosition.value else dragPosition
-                            (0 until pageCount).filter { abs(it - position) < 1.5f }
+                            (0 until pageCount).filter { abs(it - position) < 1f }
                         }
                     }
                     // The strip's travel is a long spring or the finger's own drag — either

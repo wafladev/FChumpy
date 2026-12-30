@@ -6,13 +6,21 @@ import android.os.Vibrator
 import android.view.HapticFeedbackConstants
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import slop.miho.chumpy.ui.theme.LocalUiSettings
+
+/**
+ * One process-wide scope for the short vibration pulses: pulses outlive neither the tap
+ * nor the row that fired them, so every composable sharing this scope avoids creating its
+ * own coroutine scope per listed item.
+ */
+private val HapticScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
 /**
  * A very short haptic poke for taps, gated by the "Haptic feedback" setting. A ~15ms
@@ -28,11 +36,10 @@ import slop.miho.chumpy.ui.theme.LocalUiSettings
 fun rememberHapticPoke(): () -> Unit {
     val vibrator = LocalContext.current.getSystemService(Vibrator::class.java)
     val enabled = LocalUiSettings.current.hapticFeedback
-    val scope = rememberCoroutineScope()
     return remember(vibrator, enabled) {
         {
             if (enabled && vibrator?.hasVibrator() == true) {
-                scope.launch(Dispatchers.Default) {
+                HapticScope.launch {
                     vibrator.vibrate(
                         VibrationEffect.createOneShot(POKE_MILLIS, VibrationEffect.DEFAULT_AMPLITUDE),
                     )
@@ -53,13 +60,12 @@ fun rememberHapticPoke(): () -> Unit {
 fun rememberHapticSoftPoke(): () -> Unit {
     val vibrator = LocalContext.current.getSystemService(Vibrator::class.java)
     val enabled = LocalUiSettings.current.hapticFeedback
-    val scope = rememberCoroutineScope()
     return remember(vibrator, enabled) {
         {
             if (enabled && vibrator?.hasVibrator() == true) {
                 val amplitude = if (vibrator.hasAmplitudeControl()) SOFT_POKE_AMPLITUDE
                 else VibrationEffect.DEFAULT_AMPLITUDE
-                scope.launch(Dispatchers.Default) {
+                HapticScope.launch {
                     vibrator.vibrate(
                         VibrationEffect.createOneShot(POKE_MILLIS, amplitude),
                     )
@@ -77,11 +83,10 @@ fun rememberHapticSoftPoke(): () -> Unit {
 fun rememberHapticPokes(count: Int): () -> Unit {
     val vibrator = LocalContext.current.getSystemService(Vibrator::class.java)
     val enabled = LocalUiSettings.current.hapticFeedback
-    val scope = rememberCoroutineScope()
     return remember(vibrator, enabled, count) {
         {
             if (enabled && vibrator?.hasVibrator() == true) {
-                scope.launch {
+                HapticScope.launch {
                     repeat(count) {
                         vibrator.vibrate(
                             VibrationEffect.createOneShot(POKE_MILLIS, VibrationEffect.DEFAULT_AMPLITUDE),
@@ -102,11 +107,10 @@ fun rememberHapticPokes(count: Int): () -> Unit {
 fun rememberHapticDeniedKicks(count: Int = DENIED_KICK_COUNT): () -> Unit {
     val view = LocalView.current
     val enabled = LocalUiSettings.current.hapticFeedback
-    val scope = rememberCoroutineScope()
     return remember(view, enabled, count) {
         {
             if (enabled) {
-                scope.launch {
+                HapticScope.launch(Dispatchers.Main) {
                     repeat(count) {
                         view.performHapticFeedback(deniedKickConstant())
                         delay(DENIED_KICK_INTERVAL_MILLIS)

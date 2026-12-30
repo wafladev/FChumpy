@@ -2,12 +2,13 @@ package slop.miho.chumpy.ui.theme
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
@@ -68,10 +69,24 @@ fun ChumpyTheme(
     // The wallpaper seed accents re-theme with the picture; the flow seeds itself on first
     // read, so the palette is ready wherever the theme is first composed.
     val monetHues by WallpaperPalette.hues(context).collectAsStateWithLifecycle()
-    val motion = scaledMotionScheme(settings.slowAnimations)
+    // The motion scheme and typography are identity-stable: rebuilding them on every theme
+    // recomposition (a rainbow step, a slider move) re-provided them to every consumer below.
+    val motion = remember(settings.slowAnimations) { scaledMotionScheme(settings.slowAnimations) }
     // Only the rainbow accent runs the clock; every other accent leaves it at rest.
     val rainbowHue = if (settings.accent == Accent.RAINBOW) rainbowHue() else 0f
-    val colorScheme = themeColorScheme(settings, monetHues, rainbowHue, darkTheme, context)
+    // Building a scheme walks every color through HSL conversions; the result only depends
+    // on the accent, the theme and the wallpaper seeds, not on any other UI setting.
+    val colorScheme = remember(
+        settings.accent, settings.customAccent, settings.themeMode,
+        monetHues, rainbowHue, darkTheme, context,
+    ) {
+        themeColorScheme(settings, monetHues, rainbowHue, darkTheme, context)
+    }
+    val fontFamily = appFontFamily(settings.fontId)
+    val typography = remember(fontFamily) {
+        // Null for the system font: the theme's untouched stock typography.
+        fontFamily?.let { Typography(fontFamily = it) }
+    }
     CompositionLocalProvider(
         slop.miho.chumpy.ui.components.LocalInputMode provides
             ((context as? slop.miho.chumpy.ui.components.ControllerActivity)?.controllerMode?.value
@@ -83,8 +98,7 @@ fun ChumpyTheme(
         MaterialExpressiveTheme(
             colorScheme = colorScheme,
             motionScheme = motion,
-            // Null for the system font: the theme's untouched stock typography.
-            typography = appFontFamily(settings.fontId)?.let { Typography(fontFamily = it) },
+            typography = typography,
             content = content,
         )
     }
@@ -101,7 +115,16 @@ fun backdropScheme(darkTheme: Boolean): ColorScheme {
     val settings = LocalUiSettings.current
     val context = LocalContext.current
     val monetHues by WallpaperPalette.hues(context).collectAsStateWithLifecycle()
-    return themeColorScheme(settings, monetHues, LocalRainbowHue.current, darkTheme, context)
+    val rainbowHue = LocalRainbowHue.current
+    // Every caller sits in a screen that recomposes for unrelated reasons (Home ticks once
+    // a second, the bar follows coverage); the scheme itself only changes with the accent
+    // or the seeds, so remember it instead of rebuilding a whole ColorScheme each time.
+    return remember(
+        settings.accent, settings.customAccent, settings.themeMode,
+        monetHues, rainbowHue, darkTheme, context,
+    ) {
+        themeColorScheme(settings, monetHues, rainbowHue, darkTheme, context)
+    }
 }
 
 /** The rainbow accent's current hue, provided by [ChumpyTheme] for [backdropScheme]. */
@@ -395,46 +418,32 @@ private fun ColorScheme.withSeed(argb: Int): ColorScheme {
 }
 
 /**
- * The expressive MD3 motion scheme, optionally slowed: off is the untouched built-in scheme,
- * on rebuilds the same springs with halved stiffness, stretching every animated component
- * app-wide.
+ * Lightweight motion tokens app-wide: short, bounded tweens instead of the bouncy expressive
+ * springs. Every component that asks the theme for a motion spec (Material widgets, list
+ * placement, color and alpha fades) runs for a handful of frames rather than a long spring,
+ * which keeps page switches and scrolling cheap on weaker devices. The slow-motion setting
+ * simply stretches the durations, preserving the accessibility option without the overshoot.
  */
 private fun scaledMotionScheme(slow: Boolean): MotionScheme =
-    if (!slow) {
-        MotionScheme.expressive()
-    } else {
-        ScaledExpressiveMotionScheme(0.5f)
-    }
+    LightMotionScheme(if (slow) 2f else 1f)
 
-/**
- * Expressive motion token values (material3's internal ExpressiveMotionTokens, v0_103),
- * replicated here because the tokens themselves are not public API.
- */
-private class ScaledExpressiveMotionScheme(private val factor: Float) : MotionScheme {
-    private val defaultSpatialSpec = spring<Any>(
-        dampingRatio = 0.8f,
-        stiffness = 380f * factor,
+private class LightMotionScheme(private val factor: Float) : MotionScheme {
+    private fun spatial(ms: Int) = tween<Any>(
+        durationMillis = (ms * factor).toInt(),
+        easing = FastOutSlowInEasing,
     )
-    private val fastSpatialSpec = spring<Any>(
-        dampingRatio = 0.6f,
-        stiffness = 800f * factor,
+
+    private fun effects(ms: Int) = tween<Any>(
+        durationMillis = (ms * factor).toInt(),
+        easing = LinearOutSlowInEasing,
     )
-    private val slowSpatialSpec = spring<Any>(
-        dampingRatio = 0.8f,
-        stiffness = 200f * factor,
-    )
-    private val defaultEffectsSpec = spring<Any>(
-        dampingRatio = 1f,
-        stiffness = 1600f * factor,
-    )
-    private val fastEffectsSpec = spring<Any>(
-        dampingRatio = 1f,
-        stiffness = 3800f * factor,
-    )
-    private val slowEffectsSpec = spring<Any>(
-        dampingRatio = 1f,
-        stiffness = 800f * factor,
-    )
+
+    private val defaultSpatialSpec = spatial(190)
+    private val fastSpatialSpec = spatial(130)
+    private val slowSpatialSpec = spatial(260)
+    private val defaultEffectsSpec = effects(140)
+    private val fastEffectsSpec = effects(90)
+    private val slowEffectsSpec = effects(200)
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> defaultSpatialSpec(): FiniteAnimationSpec<T> =

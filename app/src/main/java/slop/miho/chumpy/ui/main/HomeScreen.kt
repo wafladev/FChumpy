@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
@@ -591,9 +592,9 @@ private fun ServerCard(
             AnimatedContent(
                 targetState = ServerCardFace(subscription, title, flag, stickers),
                 transitionSpec = {
-                    (fadeIn(motion.defaultEffectsSpec()) +
-                        slideInVertically(motion.defaultSpatialSpec()) { it / 2 }) togetherWith
-                        fadeOut(motion.defaultEffectsSpec())
+                    (fadeIn(motion.fastEffectsSpec()) +
+                        slideInVertically(motion.fastSpatialSpec()) { it / 14 }) togetherWith
+                        fadeOut(motion.fastEffectsSpec())
                 },
                 label = "server header",
                 modifier = Modifier.weight(1f),
@@ -710,6 +711,13 @@ private fun WavyConnectBar(
     // Expressive linear indicators keep a small gap between the wavy indicator and the track.
     val gap = 4.dp
     val motion = MaterialTheme.motionScheme
+    // One path and one stroke recipe reused across every wave frame: the wave redraws at
+    // the display's pace while it shows, and a fresh Path per frame was churn on the jank path.
+    val wavePath = remember { Path() }
+    val strokePx = with(LocalDensity.current) { stroke.toPx() }
+    val wavyStroke = remember(strokePx) {
+        Stroke(width = strokePx, cap = StrokeCap.Round)
+    }
     // 0 when disconnected, 1 when connected; animating between them is the fill effect.
     val fill by animateFloatAsState(
         targetValue = if (state == TunnelState.UP || state == TunnelState.CONNECTING) 1f else 0f,
@@ -735,13 +743,13 @@ private fun WavyConnectBar(
     Canvas(modifier) {
         val widthPx = size.width
         val centerY = size.height / 2f
-        val strokePx = stroke.toPx()
         val amplitudePx = amplitude.toPx()
         val wavelengthPx = wavelength.toPx()
         val phasePx = (phase?.value ?: 0f) * wavelengthPx
 
-        fun wavePath(x0: Float, x1: Float, amp: Float): Path {
-            val path = Path()
+        fun buildWave(x0: Float, x1: Float, amp: Float): Path {
+            val path = wavePath
+            path.reset()
             var x = x0
             // Start on the curve, not on the center line — otherwise the left end bends
             // towards the middle.
@@ -755,7 +763,6 @@ private fun WavyConnectBar(
             }
             return path
         }
-        val wavyStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
         val gapPx = gap.toPx()
         val inset = strokePx / 2f
 
@@ -775,7 +782,7 @@ private fun WavyConnectBar(
         // Connecting fills left-to-right; disconnecting drains towards the right.
         when {
             fill >= 0.999f ->
-                drawPath(wavePath(0f, widthPx, amplitudePx), color, style = wavyStroke)
+                drawPath(buildWave(0f, widthPx, amplitudePx), color, style = wavyStroke)
 
             fill <= 0.001f ->
                 flatTrack(0f, widthPx)
@@ -784,14 +791,14 @@ private fun WavyConnectBar(
                 // The wave retreats to the right and exits at the right edge.
                 val left = widthPx * (1f - fill)
                 flatTrack(0f, left - gapPx)
-                drawPath(wavePath(left, widthPx, amplitudePx), color, style = wavyStroke)
+                drawPath(buildWave(left, widthPx, amplitudePx), color, style = wavyStroke)
             }
 
             else -> {
                 // Filling up from the left, the track behind it.
                 val right = widthPx * fill
                 flatTrack(right + gapPx, widthPx)
-                drawPath(wavePath(0f, right, amplitudePx), color, style = wavyStroke)
+                drawPath(buildWave(0f, right, amplitudePx), color, style = wavyStroke)
             }
         }
     }

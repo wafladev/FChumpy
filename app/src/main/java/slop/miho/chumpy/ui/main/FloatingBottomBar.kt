@@ -991,14 +991,18 @@ private fun <T : PillDestination> PillItems(
     labelBudget: Dp = Dp.Infinity,
 ) {
     val motion = MaterialTheme.motionScheme
+    // Kept as states and read only in layout/layer blocks: reading the spring's value here
+    // recomposed every pill in the bar on every frame of the label's reveal.
     val reveals = items.map { item ->
         animateFloatAsState(
             targetValue = if (item == selected) 1f else 0f,
             animationSpec = motion.defaultSpatialSpec(),
             label = "tab label reveal",
-        ).value.coerceIn(0f, 1f)
+        )
     }
-    val labelMaxWidth = labelBudget / reveals.sum().coerceAtLeast(1f)
+    val revealTotal: () -> Float = {
+        reveals.sumOf { it.value.toDouble() }.toFloat().coerceAtLeast(1f)
+    }
     Row(
         modifier = Modifier
             .padding((BarHeight - ItemHeight) / 2)
@@ -1012,8 +1016,9 @@ private fun <T : PillDestination> PillItems(
                 filledIcon = item.filledIcon,
                 label = stringResource(item.label),
                 selected = item == selected,
-                labelReveal = reveals[index],
-                labelMaxWidth = labelMaxWidth,
+                labelReveal = { reveals[index].value },
+                labelBudget = labelBudget,
+                labelRevealTotal = revealTotal,
                 onClick = { onSelect(item) },
                 focusRequester = if (item == selected) focusRequester else null,
             )
@@ -1028,8 +1033,11 @@ private fun PillItem(
     filledIcon: Int = icon,
     label: String,
     selected: Boolean,
-    labelReveal: Float,
-    labelMaxWidth: Dp,
+    /** The label's reveal spring, read at layout/layer time so its frames don't recompose. */
+    labelReveal: () -> Float,
+    /** The bar's label width budget, split across the revealed labels by [labelRevealTotal]. */
+    labelBudget: Dp,
+    labelRevealTotal: () -> Float,
     onClick: () -> Unit,
     /** Where the BACK-summon lands, on the picked pill alone. */
     focusRequester: FocusRequester? = null,
@@ -1106,14 +1114,19 @@ private fun PillItem(
         }
         Box(
             modifier = Modifier
-                .graphicsLayer { alpha = labelReveal.coerceIn(0f, 1f) }
+                .graphicsLayer { alpha = labelReveal().coerceIn(0f, 1f) }
                 .clipToBounds()
                 .layout { measurable, _ ->
-                    val limit = if (labelMaxWidth == Dp.Infinity) Constraints.Infinity else labelMaxWidth.roundToPx()
+                    val reveal = labelReveal().coerceIn(0f, 1f)
+                    val limit = if (labelBudget == Dp.Infinity) {
+                        Constraints.Infinity
+                    } else {
+                        (labelBudget / labelRevealTotal()).roundToPx()
+                    }
                     val placeable = measurable.measure(Constraints(maxWidth = limit))
                     // The spring overshoots past zero on the way out; clamped, the window
                     // would report a negative width for a frame and crash the measure.
-                    val width = (placeable.width * labelReveal)
+                    val width = (placeable.width * reveal)
                         .roundToInt()
                         .coerceIn(0, placeable.width)
                     layout(width, placeable.height) { placeable.place(0, 0) }

@@ -1707,6 +1707,14 @@ fun AboutScreen(
         SettingsGroup(
             {
                 ExternalLinkRow(
+                    title = stringResource(R.string.settings_about_mod_telegram),
+                    supporting = stringResource(R.string.settings_about_mod_telegram_handle),
+                    icon = R.drawable.ic_telegram,
+                    url = "https://t.me/wafdev",
+                )
+            },
+            {
+                ExternalLinkRow(
                     title = stringResource(R.string.settings_about_telegram),
                     supporting = stringResource(R.string.settings_about_telegram_handle),
                     icon = R.drawable.ic_telegram,

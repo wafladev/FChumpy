@@ -27,7 +27,11 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import slop.miho.chumpy.data.WallpaperPalette
 import androidx.exifinterface.media.ExifInterface
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.collectAsState
@@ -263,6 +267,10 @@ internal fun WallpaperBackdrop(
 ) {
     val image = wallpaper.image
     val gif = rememberGifWallpaper(wallpaper)
+    // Built once and swapped only when the drain actually moves; a fresh ColorMatrix and
+    // ColorFilter on every draw frame allocated two objects per frame for the whole time
+    // the offline grayscale sat at rest.
+    val saturationFilter = remember { SaturationFilter() }
     Box(modifier) {
         // The picture is drawn by hand at its true rect — the crop's cover factor with the
         // page zoom and the user's zoom multiplied in, centered, then slid by the pan —
@@ -310,16 +318,11 @@ internal fun WallpaperBackdrop(
                     if (gif != null) {
                         with(gif) { drawFrame(origin, dimensions, desaturate) }
                     } else {
-                        val grayscale = if (desaturate > 0.001f) {
-                            ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1f - desaturate) })
-                        } else {
-                            null
-                        }
                         drawImage(
                             image = image,
                             dstOffset = origin,
                             dstSize = dimensions,
-                            colorFilter = grayscale,
+                            colorFilter = saturationFilter.filterFor(desaturate),
                             filterQuality = FilterQuality.High,
                         )
                     }
@@ -333,6 +336,62 @@ internal fun WallpaperBackdrop(
                     if (alpha > 0.001f) drawRect(scrim.copy(alpha = alpha))
                 },
         )
+    }
+}
+
+/** Caches the saturation color filter across draw frames, rebuilding only as the value moves. */
+private class SaturationFilter {
+    private var builtFor = Float.NaN
+    private var filter: ColorFilter? = null
+
+    fun filterFor(desaturate: Float): ColorFilter? {
+        if (desaturate <= 0.001f) return null
+        if (filter == null || kotlin.math.abs(desaturate - builtFor) > 0.0005f) {
+            builtFor = desaturate
+            filter = ColorFilter.colorMatrix(
+                ColorMatrix().apply { setToSaturation(1f - desaturate) },
+            )
+        }
+        return filter
+    }
+}
+
+/**
+ * The full-screen wallpaper blur the picture wears away from Home, switched on only once
+ * the away transition has settled and off the moment the way home starts.
+ *
+ * A RenderEffect blur over the whole screen is the single most expensive thing the
+ * wallpaper does: animated radius or moving picture means the blurred layer is rasterized
+ * from scratch on every frame of the transition, which is what made page switches crawl on
+ * lower-end GPUs. Kept static, the blurred layer is rasterized once and cached. The zoom
+ * and the scrim still animate every frame on their own, so the move still reads smooth;
+ * the blur snaps in as they settle (and drops away as the picture starts shrinking back
+ * into focus). Read the returned state only in layer/draw blocks so the snap redraws the
+ * picture without recomposing the screen.
+ */
+@Composable
+internal fun rememberSettledWallpaperBlur(
+    away: Boolean,
+    target: Dp,
+    animationSpec: FiniteAnimationSpec<Float>,
+): State<Dp> {
+    val blurOn = remember { mutableStateOf(away) }
+    val first = remember { booleanArrayOf(true) }
+    LaunchedEffect(away) {
+        if (first[0]) {
+            first[0] = false
+            blurOn.value = away
+            return@LaunchedEffect
+        }
+        if (!away) {
+            blurOn.value = false
+        } else {
+            Animatable(0f).animateTo(1f, animationSpec)
+            blurOn.value = true
+        }
+    }
+    return remember(blurOn, target) {
+        derivedStateOf { if (blurOn.value) target else 0.dp }
     }
 }
 

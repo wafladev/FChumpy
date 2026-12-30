@@ -27,7 +27,7 @@ object WallpaperPalette {
             seeded = true
             refresh(context)
         }
-        return huesState.asStateFlow()
+        return huesFlow
     }
 
     /** Recomputes after the wallpaper changed: a tiny decode, off the main thread. */
@@ -57,6 +57,9 @@ object WallpaperPalette {
     private var refreshGeneration = 0L
 
     private val huesState = MutableStateFlow<List<Float>?>(null)
+    // One stable read-only wrapper: asStateFlow() hands out a fresh object each call, which
+    // would restart every collectAsStateWithLifecycle on it whenever the caller recomposed.
+    private val huesFlow: StateFlow<List<Float>?> = huesState.asStateFlow()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var seeded = false
 

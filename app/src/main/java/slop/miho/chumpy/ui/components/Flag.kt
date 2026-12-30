@@ -179,7 +179,11 @@ private const val FLAG_HIGH_SURROGATE = '\uD83C'
 private const val FLAG_LOW_SURROGATE_START = '\uDDE6'
 private const val FLAG_LOW_SURROGATE_END = '\uDDFF'
 
-/** A flag [emoji] drawn as text, centered in a [size] box. */
+/**
+ * A flag [emoji] drawn as text (or, for Twemoji, as a cached bitmap of the glyph), centered
+ * in a [size] box. Twemoji goes through the bitmap cache so each server row in the list
+ * draws an image instead of laying out a text paragraph while scrolling.
+ */
 @Composable
 private fun FlagEmoji(
     emoji: String,
@@ -187,6 +191,19 @@ private fun FlagEmoji(
     modifier: Modifier = Modifier,
     size: Dp = 24.dp,
 ) {
+    if (twemoji) {
+        val side = with(LocalDensity.current) { size.roundToPx() }.coerceAtLeast(1)
+        val appContext = LocalContext.current.applicationContext
+        val bitmap = remember(emoji, side) {
+            renderFlagBitmap(appContext, emoji, side)
+        }
+        Image(
+            bitmap = bitmap,
+            contentDescription = null,
+            modifier = modifier.size(size),
+        )
+        return
+    }
     val fontSize = with(LocalDensity.current) { (size * FLAG_GLYPH_SCALE).toSp() }
     Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
         Text(
@@ -204,6 +221,35 @@ private fun FlagEmoji(
             maxLines = 1,
             softWrap = false,
         )
+    }
+}
+
+private data class FlagCacheKey(val emoji: String, val sidePx: Int)
+
+private val flagCache = android.util.LruCache<FlagCacheKey, ImageBitmap>(96)
+
+/** Renders one Twemoji flag glyph once into a square bitmap, cached by emoji and pixel size. */
+private fun renderFlagBitmap(context: Context, emoji: String, side: Int): ImageBitmap {
+    val key = FlagCacheKey(emoji, side)
+    synchronized(flagCache) { flagCache.get(key) }?.let { return it }
+    val box = side.toFloat()
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        textSize = box * FLAG_GLYPH_SCALE
+        typeface = twemojiStickerTypeface(context)
+    }
+    val measured = paint.measureText(emoji)
+    if (measured > box) paint.textSize *= box / measured
+    val width = paint.measureText(emoji)
+    val metrics = paint.fontMetrics
+    val bitmap = createBitmap(side, side)
+    Canvas(bitmap).drawText(
+        emoji,
+        (box - width) / 2f,
+        (box - (metrics.descent - metrics.ascent)) / 2f - metrics.ascent,
+        paint,
+    )
+    return bitmap.asImageBitmap().also { rendered ->
+        synchronized(flagCache) { flagCache.put(key, rendered) }
     }
 }
 
